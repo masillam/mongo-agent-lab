@@ -1,0 +1,7 @@
+boto3
+pymongo
+langchain-aws>=1.0
+langchain-core>=1.0
+langgraph>=1.0
+langgraph-checkpoint-mongodb
+bedrock-agentcore

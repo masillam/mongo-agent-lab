@@ -1,0 +1,140 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Throwaway MongoDB on one EC2 instance, reachable only via SSM (no inbound internet ports)
+Parameters:
+  MongoP: {Type: String, NoEcho: true, MinLength: 16, AllowedPattern: '[A-Za-z0-9]+'}
+  EnableAgentNetworking: {Type: String, Default: 'false', AllowedValues: ['true', 'false']}
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.1-arm64
+Conditions:
+  Agent: !Equals [!Ref EnableAgentNetworking, 'true']
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties: {CidrBlock: 10.42.0.0/16, EnableDnsSupport: true, EnableDnsHostnames: true}
+  Igw: {Type: AWS::EC2::InternetGateway}
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw}
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.0.0/24
+      MapPublicIpOnLaunch: true
+      AvailabilityZone: !Select [0, !GetAZs '']
+  PrivateA:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref Vpc, CidrBlock: 10.42.1.0/24, AvailabilityZone: !Select [0, !GetAZs '']}
+  PrivateB:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref Vpc, CidrBlock: 10.42.2.0/24, AvailabilityZone: !Select [1, !GetAZs '']}
+  PublicRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: {RouteTableId: !Ref PublicRoutes, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw}
+  PublicAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnet, RouteTableId: !Ref PublicRoutes}
+  PrivateRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc}
+  AssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateA, RouteTableId: !Ref PrivateRoutes}
+  AssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PrivateB, RouteTableId: !Ref PrivateRoutes}
+
+  AgentSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties: {GroupDescription: AgentCore runtime, VpcId: !Ref Vpc}
+  MongoSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: MongoDB from the agent only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 27017, ToPort: 27017, SourceSecurityGroupId: !Ref AgentSg}
+
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns: ['arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore']
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref Role]}
+  Mongo:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, PublicAssoc]
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: t4g.small
+      IamInstanceProfile: !Ref Profile
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds: [!Ref MongoSg]
+      MetadataOptions: {HttpTokens: required}
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: {VolumeSize: 20, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+      Tags: [{Key: Name, Value: mongo-lab}]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -e
+          dnf install -y docker
+          systemctl enable --now docker
+          docker run -d --name mongo --restart unless-stopped -p 27017:27017 \
+            -v mongodata:/data/db \
+            -e MONGO_INITDB_ROOT_USERNAME=lab \
+            -e MONGO_INITDB_ROOT_PASSWORD='${MongoP}' \
+            mongo:8.0 --wiredTigerCacheSizeGB 0.5
+
+  EndpointSg:
+    Type: AWS::EC2::SecurityGroup
+    Condition: Agent
+    Properties:
+      GroupDescription: HTTPS from agent to AWS endpoints
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, SourceSecurityGroupId: !Ref AgentSg}
+  BedrockEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: Agent
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.bedrock-runtime
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateA, !Ref PrivateB]
+      SecurityGroupIds: [!Ref EndpointSg]
+  LogsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: Agent
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.logs
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateA, !Ref PrivateB]
+      SecurityGroupIds: [!Ref EndpointSg]
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: Agent
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateRoutes]
+Outputs:
+  InstanceId: {Value: !Ref Mongo}
+  MongoPrivateIp: {Value: !GetAtt Mongo.PrivateIp}
+  Subnets: {Value: !Sub '${PrivateA},${PrivateB}'}
+  AgentSecurityGroup: {Value: !Ref AgentSg}
